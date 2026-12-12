@@ -76,6 +76,32 @@ else, don't run that file."* —— 因此我们不可能也不应该以任何�
 
 另含三层链接防护（枚举跳过 `ReparsePoint` → 祖先链逐层检查 → 删除后复查存在性）。
 
+## 安装
+
+本仓库的根目录**就是一个 DSH skill 目录**（`SKILL.md` 在最外层），所以下载后整包放进去即可：
+
+```powershell
+# 1) 取下来
+Invoke-WebRequest -Uri 'https://codeload.github.com/year6533-create/disk-space-review/zip/refs/heads/main' -OutFile skill.zip
+Expand-Archive skill.zip -DestinationPath "$env:TEMP\dsr"
+
+# 2) 放到 skill 目录（二选一）
+#   全局：所有会话可用
+Move-Item "$env:TEMP\dsr\disk-space-review-main" "$env:USERPROFILE\.agents\skills\disk-space-review"
+#   仅某个项目
+# Move-Item "$env:TEMP\dsr\disk-space-review-main" "<项目路径>\.agents\skills\disk-space-review"
+```
+
+放好后**新开一个会话**即可被自动发现（无需重启整个应用）。也可以 `git clone` 后手动拷贝目录。
+
+⚠️ 两个必须知道的运行前提：
+
+- **执行 `-Apply` 必须在没有文件沙箱限制的终端里**。在 agent 沙箱内，回收站元数据写不进去，
+  `clean.ps1` 的探针会检测到"回收被静默降级为永久删除"并以退出码 4 拒绝整批操作——**这是保护，
+  不是故障**。演练（不带 `-Apply`）在任何环境都能正常跑。
+- 脚本按 **Windows PowerShell 5.1** 编写并测试，全部文件为 **UTF-8 with BOM**。若你的环境是
+  PowerShell 7+，脚本未经验证，请先在测试目录上演练。
+
 ## 用法
 
 ```powershell
