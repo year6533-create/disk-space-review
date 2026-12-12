@@ -1,0 +1,77 @@
+# NOTICE
+
+本仓库的方法论与判据源自对开源项目 **krezio/roomy** 的源码审计，以及对其已发布产物
+（Microsoft Store 版 `0.1.8.0`）的静态取证。本仓库与 krezio、与下列任何同名产品
+**均无隶属、授权或赞助关系**。
+
+---
+
+## 1. 上游许可声明（依 MIT 要求保留）
+
+```
+MIT License
+
+Copyright (c) 2026 krezio
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+```
+
+来源仓库：<https://github.com/krezio/roomy>（MIT）
+
+## 2. 本仓库如何使用上游内容
+
+- **没有移植任何 C# 源代码**。全部脚本是以 PowerShell 重新实现。
+- 引用形式为**注明出处的观察与结论**：路径模板、阈值常量、档位语义、安全护栏的行为契约，
+  均以 `文件:行` 标注在 `references/` 中，属于注明来源的引用与评述。
+- 上游的界面中文文案（`strings.json`，264 键）在 `references/voice.md` 中**逐字摘录并注明键名**，
+  用于说明话术规范；这些文字版权归 krezio 所有，依 MIT 条款随本仓库一并分发。
+
+## 3. 与同名产品的区分（重要）
+
+微软商店与 winget 中**至少存在三款都叫 "Roomy"、都做磁盘清理的独立产品**。本仓库主要依据第一个：
+
+| 产品 | 开发者 | 许可 | 与本仓库的关系 |
+|---|---|---|---|
+| Roomy – Free Up Space（商店 ID `9P983BK0XVMC`） | **krezio** | **MIT，开源** | 主要来源：源码审计 + 对其 `Roomy.exe` 的静态取证 |
+| Roomy（winget `Keethesh.Roomy`，官网 roomy-62r.pages.dev） | Keethesh Mootoosamy | **Proprietary** | **仅**参考其官网公开描述的产品理念；**未解包、未反编译、未复制其代码或数据文件** |
+| Roomy: Disk Cleaner and Mapper（商店 ID `9p0rzc2zhfbb`） | PaperKite | 商业 | 无关，未参考 |
+
+关于第二款：`dupes.ps1`（size → partial hash → full hash 三级收敛）与 `apps.ps1`
+（实测体积与安装器自报体积并列）这两项能力**在 krezio 代码中不存在**，其设计思路取自
+第二款产品**公开描述的可观察行为**（可观察的产品理念不受版权保护）。这一点在两个脚本的
+文件头、控制台脚注与 JSON 输出字段中均已标注，不得被理解为逆向所得。
+本仓库未获取、未解包该款的任何安装包（其 NSIS 安装包的下载在授权确认前即已停止）。
+
+## 4. 取证结论中的版本差异（引用前请复核）
+
+- 本仓库以 `main` 分支源码提取的 13 类路径模板、阈值与档位，已用 REA 对 `0.1.8.0` 的
+  `Roomy.dll` 抽样核对：`Safety{Safe,Review}`、`CleanAction` 五值、12 项 P/Invoke、
+  `Downloads` 的 KNOWNFOLDERID 全部一致。
+- 但 `DiskLabel`（虚拟磁盘归属识别）**只存在于 `main` 分支的未发布提交**：在 `0.1.8.0`
+  的二进制清单中该类型出现次数为 0。因此本仓库的虚拟磁盘识别是**自行实现**，
+  不得称为从上游移植。
+
+## 5. 未经核实的推断
+
+`references/` 中标注为「推断」「外推」「未验证」的条目（例如部分包管理器缓存位置、
+硬链接处理、符号链接、超长路径、真实清空回收站的成功路径）**不构成已证实的事实**，
+请勿据此宣传能力。
+
+## 6. 本仓库的关键自主结论（非上游内容）
+
+以下是在本机实测中独立发现、并已据以加固的行为，上游并不具备：
+
+- **文件沙箱会让「送回收站」静默退化为永久删除**：`SHFileOperationW` 带 `FOF_ALLOWUNDO`
+  时返回 `0x00000000`、源文件消失，但 `C:\$Recycle.Bin\<SID>` 不生成 `$I/$R`。
+  返回码与「文件消失」两项都不足以证明回收成功，故本仓库强制运行回收能力探针。
+- `SHQueryRecycleBinW` 在该环境返回 `0x80070005` 不可用；配额需读
+  `HKLM\...\Explorer\BitBucket\Volume\<GUID>\MaxCapacity`。
+- `Shell.Application` 的回收站视图与物理目录计数严重不符（1 vs 333），验证不得依赖 COM。

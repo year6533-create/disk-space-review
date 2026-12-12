@@ -1,0 +1,7 @@
+﻿# 运行产物与取证中间物，不入库
+stage*.json
+*.confirmed.json
+*_scan*.out
+*_probe*
+*.tmp
+.BIN/
