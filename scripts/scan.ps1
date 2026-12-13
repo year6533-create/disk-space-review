@@ -66,14 +66,7 @@ function Get-Normalized([string]$s) {
     if ([string]::IsNullOrEmpty($s)) { return '' }
     -join ($s.ToLower().ToCharArray() | Where-Object { [char]::IsLetterOrDigit($_) })
 }
-# StrictMode 2.0 下读取不存在的属性会抛错；注册表卸载键的 DisplayName/Publisher/InstallLocation
-# 都可能缺失，必须走这个安全读取器。
-function Get-Prop($Obj, [string]$Name) {
-    if ($null -eq $Obj) { return $null }
-    $pi = $Obj.PSObject.Properties[$Name]
-    if ($null -ne $pi) { return $pi.Value }
-    return $null
-}
+# Get-Prop（安全属性读取器）由 guard.ps1 提供——曾有 scan/clean/apps 三份拷贝，已合一。
 function Get-InstalledNameSet {
     $set = New-Object 'System.Collections.Generic.HashSet[string]'
     $keys = @(
@@ -107,9 +100,7 @@ function Get-InstalledNameSet {
             if ($n.Length -ge 3) { [void]$set.Add($n) }
         }
     }
-    # 用 @(…) 强制展开为真数组：`return ,$set` 会让调用方 foreach 拿到整个集合对象，
-    # 「已安装」交叉验证随之退化成一次无意义比较 —— 那会把已安装软件误判成残留。
-    # 不用 .ToArray()：它对实际类型有假设，一旦上游变化就整脚本崩掉。
+    # @(…) 强制展开为真数组：`return ,$set` 会让 foreach 拿到整个集合对象、把已装误判成残留（_test_props B05 钉死）。
     return @($set)
 }
 function Test-BelongsInstalled([string]$name, $set) {
@@ -125,6 +116,9 @@ function Find-Leftover {
     $set = Get-InstalledNameSet
     $roots = @($L, $R, (Join-Path (Split-Path $L -Parent) 'LocalLow'))
     $now = [DateTime]::UtcNow
+    # A1 早停：残留判定要求"90 天未变动"。遇到任何一个 90 天内的文件即可整目录短路，
+    # 不必先付全树遍历成本（此前 2.2GB 的活跃目录会被完整走完才判"不是残留"）。
+    $abortT = $now.AddDays(-90)
     foreach ($rt in $roots) {
         if (-not (Test-Path -LiteralPath $rt)) { continue }
         foreach ($d in (Get-ChildItem -LiteralPath $rt -Directory -Force -ErrorAction SilentlyContinue)) {
@@ -133,9 +127,9 @@ function Find-Leftover {
             if (($d.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
             if (($d.Attributes -band [IO.FileAttributes]::System) -ne 0) { continue }
             if (Test-BelongsInstalled $d.Name $set) { continue }
-            $m = Measure-Tree -Path $d.FullName
+            $m = Measure-Tree -Path $d.FullName -AbortNewerThanUtc $abortT
+            if ($m.Aborted) { continue }          # 含 90 天内新文件 ⇒ 在用目录，不是残留
             if ($m.Bytes -lt 50MB) { continue }
-            if (($now - $m.Newest).TotalDays -lt 90) { continue }
             $parent = Split-Path $d.FullName -Parent
             $loc = Split-Path $parent -Leaf
             [pscustomobject]@{ Name = $d.Name; Path = $d.FullName; Bytes = $m.Bytes; Files = $m.Files;
@@ -145,7 +139,9 @@ function Find-Leftover {
 }
 
 # ---------- 类别表 ----------
-# Tier: Safe / Rebuilds / Check / Keep      Default: 是否自动进入待清理清单
+# Tier 代码真值：Safe / Check / Keep（Default=是否自动进待清理清单）。
+# 对外四分法的 "Rebuilds itself" 只是话术：包管理缓存重建代价随环境差异太大，
+# 本实现一律 Check+不预选（2026-12-13 决策：文档迁就实现，反例③）。
 $items = New-Object System.Collections.Generic.List[object]
 
 # ---------- 缓存位置必须「问工具」，不能硬编码 ----------
@@ -234,9 +230,7 @@ foreach ($pp in (Get-ChildItem (Join-Path $L 'Mozilla\Firefox\Profiles') -Direct
 }
 Add-Item 'browser' 'Opera' (Join-Path $L 'Opera Software\Opera Stable\Cache') 'Safe' $true '网站的本地副本。登录状态不受影响。' 'Delete' $null
 
-# 注意：DSH 等 agent 沙箱会把 $env:TEMP 重写为 %LOCALAPPDATA%\Temp\dsh-XXXX 这样的
-# **每次调用独立的私有目录**。用它当"用户临时目录"会测到接近 0 的空气，导致整类漏报。
-# 必须显式取 %LOCALAPPDATA%\Temp 本体。
+# 用户 temp 一律显式取 %LOCALAPPDATA%\Temp 本体：agent 沙箱会把 $env:TEMP 重写为私有空气目录（_test_props B07）。
 Add-Item 'temp' 'User temp' (Join-Path $L 'Temp') 'Safe' $true '应用工作时产生却忘记清理的残留。仅清理超过一天的文件。' 'Delete' 1
 
 foreach ($a in @(
@@ -252,8 +246,6 @@ foreach ($l in @('Spotify\Browser','Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Mi
     Add-Item 'apps' (Split-Path $l -Leaf) (Join-Path $L $l) 'Safe' $true '缓存，需要时自动重建。' 'Delete' $null
 }
 # 包管理器缓存：位置由工具自身决定，且重建代价差异极大 → 一律 Check / 不预选。
-# 内联展开（不走「函数返回集合」）：List[object] 经 @() 返回在本机抛 ArgumentException，
-# 而这类失败会静默吃掉整条缓存探测，得不偿失。
 foreach ($s in $script:PkgSpecs) {
     $root = Resolve-CacheDir -EnvVars $s.env -Query $s.q -Fallback $s.fb
     if (-not $root) { $script:UnresolvedCaches += $s.n; continue }
@@ -410,7 +402,7 @@ $report = [pscustomobject]@{
     scanned_at = (Get-Date).ToUniversalTime().ToString('o')
     elevated   = $Elevated
     drives     = $drives
-    safe_bytes = [long](($items | Where-Object { $_.Tier -in 'Safe','Rebuilds' -and $_.Default } | Measure-Object Bytes -Sum).Sum)
+    safe_bytes = [long](($items | Where-Object { $_.Tier -eq 'Safe' -and $_.Default } | Measure-Object Bytes -Sum).Sum)
     review_bytes = [long](($items | Where-Object { $_.Tier -eq 'Check' } | Measure-Object Bytes -Sum).Sum)
     by_category = $byCat
     items = $items

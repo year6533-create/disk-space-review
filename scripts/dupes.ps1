@@ -39,10 +39,8 @@ $minBytes = [long][Math]::Round($MinSize * 1MB)
 if ($minBytes -lt 1) { $minBytes = 1 }
 
 # ---------- 扫描根归一化 ----------
-# 实测坑：用 `powershell.exe -File` 传多根时，PowerShell 不会把 'A B' 或 'A,B' 展开成
-# [string[]] 的多个元素——多余的值会串到后面的位置参数上（本机实测：第二根被绑给了 -Out，
-# 于是 Set-Content 试图把 JSON 写进那个目录，报 UnauthorizedAccessException）。
-# 这里自己拆：仅当逗号切出的**每一段都是存在的路径**时才拆，避免误伤名字里含逗号的单个路径。
+# `powershell.exe -File` 不会把 'A,B' 拆成多元素，多余值会串位到后续参数（本机实测第二根被
+# 绑给了 -Out）。这里自行拆逗号，且**仅当每段都存在**才拆，避免误伤含逗号的单个路径（B10）。
 $roots = New-Object System.Collections.Generic.List[string]
 foreach ($rawIn in $Path) {
     $one = ([string]$rawIn).Trim('"', ' ')
@@ -135,9 +133,7 @@ function Get-FullDigest {
     } finally { $fs.Dispose() }
 }
 
-# ---------- L0：枚举（不跟随链接、跳过 .net） ----------
-# 跳过 .net 对齐上游 FileOps.cs:19-24：单文件 .NET 应用正从该目录加载文件，
-# 一旦把它的内容算进重复组，后续 stage 就可能在程序运行时要它的文件时把副本送走。
+# ---------- L0：枚举（不跟随链接、跳过 .net——把 .net 算进重复组=给运行中的程序埋雷） ----------
 $bySize = @{}
 $meta   = @{}
 $fileCount = 0
@@ -397,8 +393,7 @@ if ($errors.Count -gt 0) {
 # ---------- stage.json ----------
 if ($Out) {
     $Out = ([string]$Out).Trim('"', ' ')
-    # 防呆：-Out 指到已存在的目录时，Set-Content 会抛一句看不出根因的 UnauthorizedAccessException
-    # （本机实测：那是多根串位造成的，见上面的扫描根归一化）。这里把话说清楚。
+    # -Out 指到目录时给出可读原因而非 UnauthorizedAccessException（B11）。
     if (Test-Path -LiteralPath $Out -PathType Container) {
         throw "拒绝写入：-Out '$Out' 是一个目录，请给具体的 .json 文件名。"
     }

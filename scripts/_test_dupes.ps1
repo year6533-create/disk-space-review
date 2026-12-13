@@ -21,18 +21,28 @@ $ext    = Join-Path $env:TEMP 'dtest_out'     # 链接目标：必须在扫描�
 $json   = Join-Path $env:TEMP 'dtest_stage.json'
 $json2  = Join-Path $env:TEMP 'dtest_stage_keep.json'
 # 禁区演示目录：本次自建的临时目录，位于 MyDocuments 子树（guard.ps1 的 Tier B 禁区）内。
-$proot  = Join-Path (Join-Path $env:USERPROFILE 'Documents\deepseek-harness\default-workspace') '_dupes_protect_demo'
+# B20 修正：旧写法在 Documents 下建三层目录壳、收尾只删最内层——在真实用户目录里留两层空壳。
+# 现在直接建在 MyDocuments 根（同样是 Tier B 禁区），收尾整目录删除。
+$proot  = Join-Path ([Environment]::GetFolderPath('MyDocuments')) '_dupes_protect_demo'
 $protectJson = Join-Path $env:TEMP 'dtest_protect.json'
 $sz = 1048576              # 1 MB
 
 if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
-if (Test-Path -LiteralPath $proot) { Remove-Item -LiteralPath $proot -Recurse -Force }
+if (Test-Path -LiteralPath $proot) { Remove-Item -LiteralPath $proot -Recurse -Force -ErrorAction SilentlyContinue }
 if (Test-Path -LiteralPath $ext) { Remove-Item -LiteralPath $ext -Recurse -Force }
 foreach ($d in @('pair1', 'pair2', 'pair3', 'pair4', 'inside', 'dn\bin', 'dn\.net\app')) {
     New-Item -ItemType Directory -Path (Join-Path $root $d) -Force | Out-Null
 }
 New-Item -ItemType Directory -Path $ext -Force | Out-Null
-New-Item -ItemType Directory -Path $proot -Force | Out-Null
+# B21 同族原则：环境事实不得当恒真断言。受限沙箱（如 DSH 只放行工作区）写不进 Documents 根，
+# 此时 Q 组显式 SKIP——不伪造通过，也不把环境差异算成代码失败。
+# B21 同族原则：受限环境写不进 Documents 根时 Q 组如实 SKIP，不伪造通过也不误报失败。
+$script:ProtectEnabled = $true
+try { New-Item -ItemType Directory -Path $proot -Force -ErrorAction Stop | Out-Null }
+catch {
+    $script:ProtectEnabled = $false
+    Write-Output ('NOTE: 当前环境无法在 Documents 根建禁区演示目录（' + $_.Exception.Message.Split("`n")[0] + '）——Q 组本轮跳过，不计通过。')
+}
 foreach ($f in @($json, $json2, $protectJson)) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force } }
 
 $rng = New-Object System.Random 20261213
@@ -83,8 +93,10 @@ $dnA = New-RandBytes $sz
 
 # --- G：禁区（Documents 子树）里放两个相同文件
 $pd = New-RandBytes $sz
-[System.IO.File]::WriteAllBytes((Join-Path $proot 'p1.bin'), $pd)
-[System.IO.File]::WriteAllBytes((Join-Path $proot 'p2.bin'), $pd)
+if ($script:ProtectEnabled) {
+    [System.IO.File]::WriteAllBytes((Join-Path $proot 'p1.bin'), $pd)
+    [System.IO.File]::WriteAllBytes((Join-Path $proot 'p2.bin'), $pd)
+}
 
 Write-Output ''
 Write-Output '=== 夹具清单 ==='
@@ -172,18 +184,23 @@ if ($st2) {
     Assert-True ($st2.items[0].Tier -eq 'Check' -and (-not $st2.items[0].Default)) ('P Tier=' + $st2.items[0].Tier + ' Default=' + $st2.items[0].Default + '（不预选）')
 } else { Assert-True $false 'M/N/O/P 未写出 -Keep 的 stage JSON' }
 
-$out3 = Invoke-Dupes -ScanRoot $proot -Extra @('-Out', $protectJson, '-Keep', (Join-Path $proot 'p1.bin')) -Tag 'PASS-3（禁区：Documents 子树内的相同文件对）'
-Write-Output '--- 原始输出 ---'
-foreach ($l in $out3) { Write-Output $l }
-$txtProt = @($out3 | Where-Object { $_ -match '受保护' })
-Assert-True ($txtProt.Count -ge 1) ('Q1 禁区组显式标注「受保护」（行数=' + $txtProt.Count + '）')
-$st3 = $null
-if (Test-Path -LiteralPath $protectJson) { $st3 = Get-Content -LiteralPath $protectJson -Raw | ConvertFrom-Json }
-if ($st3) {
-    Assert-True ($st3.group_count -eq 1) ('Q2 禁区组没有被悄悄剔除，仍出现在 groups 里（' + $st3.group_count + '）')
-    Assert-True ($st3.protected_files -eq 2) ('Q3 protected_files=2（实际 ' + $st3.protected_files + '）')
-    Assert-True ($st3.items.Count -eq 0) ('Q4 即便给了 -Keep，禁区路径也不产生待删条目（' + $st3.items.Count + '）')
-    } else { Assert-True $false 'Q2/Q3/Q4 未读到禁区 stage JSON' }
+# B21 sibling rule: in restricted envs Q-group is honestly SKIPPED (see NOTE above).
+if ($script:ProtectEnabled) {
+    $out3 = Invoke-Dupes -ScanRoot $proot -Extra @('-Out', $protectJson, '-Keep', (Join-Path $proot 'p1.bin')) -Tag 'PASS-3（禁区：Documents 子树内的相同文件对）'
+    Write-Output '--- 原始输出 ---'
+    foreach ($l in $out3) { Write-Output $l }
+    $txtProt = @($out3 | Where-Object { $_ -match '受保护' })
+    Assert-True ($txtProt.Count -ge 1) ('Q1 禁区组显式标注「受保护」（行数=' + $txtProt.Count + '）')
+    $st3 = $null
+    if (Test-Path -LiteralPath $protectJson) { $st3 = Get-Content -LiteralPath $protectJson -Raw | ConvertFrom-Json }
+    if ($st3) {
+        Assert-True ($st3.group_count -eq 1) ('Q2 禁区组没有被悄悄剔除，仍出现在 groups 里（' + $st3.group_count + '）')
+        Assert-True ($st3.protected_files -eq 2) ('Q3 protected_files=2（实际 ' + $st3.protected_files + '）')
+        Assert-True ($st3.items.Count -eq 0) ('Q4 即便给了 -Keep，禁区路径也不产生待删条目（' + $st3.items.Count + '）')
+        } else { Assert-True $false 'Q2/Q3/Q4 未读到禁区 stage JSON' }
+} else {
+    Write-Output '  SKIP  Q1..Q4 禁区组（环境无法写 Documents 根；见上方 NOTE）'
+}
 
 # --- PASS-4：控制组。哨兵与 anchor 逐字节相同，差别只在「扫描根里有没有链接目标」。
 #     若这里也不成组，说明 E 的结论是假的（可能内容根本没相同）。

@@ -1,54 +1,23 @@
 ﻿<#
-clean.ps1 — disk-space-review 的执行入口（两段式硬边界的第二段）。
+clean.ps1 — disk-space-review 执行入口（两段式硬边界的第二段；契约见 SKILL.md「执行契约」）。
 
-契约来源：SKILL.md「执行契约」+ 2026-12-13 与 lead 的双向实测互证。
+决定实现路线的本机实证（每条都有 _test_props.ps1 测试编号钉住，防再犯记录已固化进测试）：
+- SHFileOperationW：SHFILEOPSTRUCTW 字段顺序 hwnd,wFunc,pFrom,pTo,fFlags,…，fFlags 在 pTo 之后
+  （B01 偏移断言）；pFrom 与 pTo 均须双 null 终止（B02）。DSH 文件沙箱内它会返回 0x0、源文件
+  消失、但回收站无新增 $I —— 回收被静默降级为永久删除（B03 ⇒ 按卷探针，探针不过整卷拒绝，
+  退出码 4；返回值与"文件消失"都不是回收成功的证据）。
+- SHQueryRecycleBinW 本机不可用(0x80070005)且不得再引用（B04）：配额读
+  HKCU\…\Explorer\BitBucket\Volume\<GUID>\MaxCapacity（MB，实测校准），未设按卷容量 5% 估算
+  并标注依据；用量=物理 SID 目录 $R* 递归求和（$I.i64Size 对目录恒 0，不可用——B16）。
+- NukeOnDelete=1 卷"回收"即永久删除 ⇒ 拒绝。SHEmptyRecycleBinW 需显式 -ConfirmEmptyRecycleBin，
+  0x8000FFFF 仅当该卷确有 $Recycle.Bin 才记"已为空"。
+- 成功以 Test-Path 复查 + $I 元数据双关为准，不信返回值。
 
-【本机实证，决定了实现路线】
-- SHFileOperationW（FO_DELETE | FOF_SILENT|NOCONFIRMATION|ALLOWUNDO|NOCONFIRMMKDIR|
-  NOERRORUI|WANTNUKEWARNING = 0x4654，hwnd=0）：
-  · 官方 SHFILEOPSTRUCTW 字段顺序是 hwnd,wFunc,pFrom,pTo,fFlags,fAnyOperationsAborted,
-    hNameMappings,lpszProgressTitle（MSDN shellapi.h），**fFlags 排在 pTo 之后**。
-    把 fFlags 放第三位会让 API 读到的标志整体错位（丢 NOCONFIRMATION → 弹模态确认框挂死；
-    丢 ALLOWUNDO → 静默硬删），而调用返回正常，极难察觉。首轮"挂死 120s"即此二因叠加。
-  · pFrom **和** pTo 都必须双 null 终止。MSDN Remarks 原话：单 \0 会让函数越界读内存
-    直到撞上随机双 null，"可致缓冲区 overrun，并可能误删无关数据"。
-  · 修正后本机实测：0x0 秒回不挂、文件消失——但在 DSH 受限会话内回收站 SID 目录
-    **无新增 $I 元数据**（2026-12-13 A/B 实证，marker 方法经既有 $I 条目 5/5 自校验；
-    与 lead 早前"能命中 marker"的会话观察不一致，疑为本会话沙箱拦截 $Recycle.Bin 写入
-    后 shell 静默回落硬删）。
-  → 因此不信返回值：**按卷**先以探针自造文件验证"回收能否真进回收站"（多盘场景不因
-    系统盘失败误拦其它卷），探测不过的卷整卷拒绝（绝不无监督硬删）；通过的卷再逐路径
-    核 $I 元数据后才记 Recycled。
-- SHQueryRecycleBinW：C# 默认布局 int+long+long size=24 才是正确 ABI（实测 24 被 API 接受；
-  Pack=4 得 size=20 反报 0x80070057 E_INVALIDARG——"改 Pack 修可用性"的说法是错的）。
-  24 字节布局在本机会话内 C:/D: 返回 0x80070005(E_ACCESSDENIED)、E: 返回 0x80004005(E_FAIL)：
-  环境限制，非布局问题。任何"先查回收站用量再决定"的设计不能依赖该 API。
-  → 回收站**当前用量**改用文件系统实测：枚举 <卷>:\$Recycle.Bin\<SID>\ 的 $R* 条目求和
-     Length。要点：$R 前缀同时覆盖文件与目录两条目，目录条目必须再递归求和；$I 的
-     i64Size 对目录恒为 0（上游 Native.cs:81-89 据此计数即是 bug，会系统性低估用量）。
-     SID 实测不依赖 shell 权限。这是对上游"只用 SHQueryRecycleBinW 取用量、且拿不到
-     配额"的一处有意改进。运行时数值随回收站内容浮动，注释不写死样例数字。
-  → 卷**配额**读注册表 HKCU\...\Explorer\BitBucket\Volume\<卷GUID>\MaxCapacity
-     （REG_DWORD，单位 MB——实测校准：25179/49740 ≈ C/D 卷容量 5%）；卷 GUID 经
-     GetVolumeNameForVolumeMountPointW 映射；无自定义配额时按卷容量 5% 估算并如实标注。
-  → NukeOnDelete=1 的卷："回收"实为永久删除，拒绝。
-- 配额预判是防弹窗挂死的唯一闸门（超配额正是上游 RecycleTests.cs:19-20 的挂死场景）：
-  用量实测 + 本批预估 > 配额 → 跳过并如实报告，交用户手工处理，绝不再碰该卷。
-- SHEmptyRecycleBinW(SHERB=0x7) 本机可用 → 清空条目走它；必须另带 -ConfirmEmptyRecycleBin
-  （agent 层须先向用户确认：清空后回收站一切内容不可恢复）。返回 0x8000FFFF 仅在
-  该卷确有 $Recycle.Bin 时按"已为空"处理，否则视为盘符无回收站 → Failed（防误判）。
-- 删除成功一律以 Test-Path 复查为准，不信 API 返回值（SKILL 第 7 条）。
-
-【两段式】
-  1) 不带 -Apply：逐条复核（档位/动作/护栏/配额/卷状态/路径存在）→ 打印计划 →
-     写 <stage>.confirmed.json（stage 文件 SHA256 + 条目 Path+Bytes+Action+Tier 指纹）。零删除。
-  2) 带 -Apply：必须存在 confirmed，且 stage 哈希、条目指纹与复核时一致，否则拒绝。
-
-【分账】条目三类不合并：Recycled（真回收）/ HardDenied（系统硬拒绝：0x80070005/0x80004005，
-  文件未动，说明该卷回收站被禁用或沙箱不可写——单列并继续批次）/ Failed（实际失败），
-  加上策略层 Denied 与 Skipped；文件数分 Files（真正腾出空间）与 RecycledFiles（进回收站）。
-  回收条目不计入 Files、回收字节不计入 Freed，并明示"清空回收站后空间才真正释放"。
-  另列卷空闲前后实测差值（与名义累计两套口径）。退出码 0/2/4=正常/有失败/环境不支持回收站。
+分账（互斥五桶，B03 断言 Σ桶==条目数）：Recycled/Skipped/Denied/HardDenied/Failed；
+回收条目计 RecycledFiles、回收字节不计 Freed——唯一的"已释放"数字是卷空闲实测差值。
+退出码：0 正常｜1 用法错误｜2 账上有 Failed｜4 环境不支持回收站。
+两段式：不带 -Apply 写 <stage>.confirmed.json（stage SHA256 + 归一化绝对路径条目指纹）；
+带 -Apply 指纹必须一致。-RecycleBinProbe 为测试注入钩子，伪造判定、绝不触碰文件系统。
 #>
 [CmdletBinding()]
 param(
@@ -62,15 +31,9 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'guard.ps1')
 
-# ---------- 账本（内联 += 数组；不用 List[object]+@() 返回，环境实测会抛 ArgumentException） ----------
-# 回收动作分三类，绝不合并（lead 决策 2）：
-#   Recycled   = 真回收成功（消失 + $I 元数据证实，或注入模拟并带水印）
-#   HardDenied = 系统硬拒绝（0x80070005/0x80004005）：文件未动，卷的回收站被禁用/沙箱不可写
-#   Failed     = 实际失败（意外码、部分消失、marker 未证实等）
-# Files 只计"真正删掉、腾出空间"的文件数；回收条目计入 RecycledFiles——进回收站不等于腾地方。
 $script:Cnt = [pscustomobject]@{
     RecycledItems = 0; SkippedItems = 0; DeniedItems = 0; FailedItems = 0; HardDeniedItems = 0
-    RecycledBytes = [long]0; EmptyBinDone = 0; Files = 0; RecycledFiles = 0; YoungFiles = 0; SimItems = 0
+    RecycledBytes = [long]0; EmptyBinDone = 0; RecycledFiles = 0; YoungFiles = 0; YoungDirs = 0; SimItems = 0
 }
 $script:Rows  = @()
 $script:Notes = @()
@@ -81,14 +44,9 @@ $script:VolHalted = @{}       # 卷 -> $true：该卷剩余条目中止
 
 function Add-Row {
     param([string]$Status, $Item, [string]$Detail)
-    $script:Rows += [pscustomobject]@{ Status = $Status; Cat = [string](Get-PropSafe $Item 'Category'); Name = [string](Get-PropSafe $Item 'Name'); Detail = $Detail }
+    $script:Rows += [pscustomobject]@{ Status = $Status; Cat = [string](Get-Prop $Item 'Category'); Name = [string](Get-Prop $Item 'Name'); Detail = $Detail }
 }
-function Get-PropSafe($Obj, [string]$Name) {
-    if ($null -eq $Obj) { return $null }
-    $pi = $Obj.PSObject.Properties[$Name]
-    if ($null -ne $pi) { return $pi.Value }
-    return $null
-}
+# Get-Prop 由 guard.ps1 统一提供（历史上三处重复定义）。
 function Get-DriveFree {
     param([string]$Root)                     # 形如 'C:\'；$null=读不到，照实说
     $v = $null
@@ -135,7 +93,7 @@ public static class RoomyVolQ {
         $rk = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume\' + $st.GUID
         if (Test-Path -LiteralPath $rk) {
             $p = Get-ItemProperty -LiteralPath $rk
-            $mc = Get-PropSafe $p 'MaxCapacity'; $nd = Get-PropSafe $p 'NukeOnDelete'
+            $mc = Get-Prop $p 'MaxCapacity'; $nd = Get-Prop $p 'NukeOnDelete'
             if ($null -ne $nd -and [int]$nd -eq 1) {
                 $st.Nuke = $true
                 $st.QuotaBasis = 'NukeOnDelete=1：该卷"回收"实为永久删除'
@@ -202,8 +160,9 @@ function Write-Summary {
     if ($c.SimItems -gt 0) {
         Write-Output ('[注入模拟，未验证真实回收] Simulated=' + $c.SimItems + ' ——本轮回收数字是模拟判定，不代表回收站真实状态；真实执行不得带 -RecycleBinProbe。')
     }
-    Write-Output ('文件账：真删除并腾出空间的文件数=' + $c.Files + ' ｜ 已回收进回收站的条目数=' + $c.RecycledFiles +
-        '（回收≠腾出空间，清空回收站后 Files 才增长；temp 类一日内保留=' + $c.YoungFiles + '）')
+    Write-Output ('文件账：已回收进回收站的条目数=' + $c.RecycledFiles +
+        '（回收≠腾出空间——本工具无硬删路径，唯一"已释放"口径见下方卷空闲实测差值；' +
+        'temp 类一日内保留=' + $c.YoungFiles + ' 文件 + ' + $c.YoungDirs + ' 目录）')
     Write-Output ('名义累计（清单口径）：回收条目=' + (Format-Bytes $c.RecycledBytes) + ' ——不计入 Freed')
     if ($Applied) {
         Write-Output ''
@@ -309,19 +268,19 @@ try {
     $raw = Get-Content -Raw -Encoding UTF8 -LiteralPath $Stage
     $doc = $raw | ConvertFrom-Json
 } catch { throw ('拒绝执行：stage.json 解析失败：' + $_.Exception.Message) }
-$allItems = @(Get-PropSafe $doc 'items')
+$allItems = @(Get-Prop $doc 'items')
 if ($allItems.Count -eq 0) { throw '拒绝执行：清单里没有 items，文件可能不是 scan.ps1 的产物。' }
 $needFields = @('Category', 'Name', 'Path', 'Bytes', 'Tier', 'Action')
 foreach ($i in $allItems) {
     foreach ($fn in $needFields) {
-        if ($null -eq (Get-PropSafe $i $fn)) { throw ('拒绝执行：清单条目缺少字段 ' + $fn + '（疑似手工改坏）。') }
+        if ($null -eq (Get-Prop $i $fn)) { throw ('拒绝执行：清单条目缺少字段 ' + $fn + '（疑似手工改坏）。') }
     }
 }
 
 # ---------- 选择（Category 或条目 Name 精确匹配，大小写不敏感） ----------
 $selected = @()
 foreach ($i in $allItems) {
-    $cat = [string](Get-PropSafe $i 'Category'); $nm = [string](Get-PropSafe $i 'Name')
+    $cat = [string](Get-Prop $i 'Category'); $nm = [string](Get-Prop $i 'Name')
     $m = $false
     foreach ($s in $selList) {
         if ([string]::Equals($cat, [string]$s, [StringComparison]::OrdinalIgnoreCase) -or
@@ -330,28 +289,30 @@ foreach ($i in $allItems) {
     if ($m) { $selected += $i }
 }
 if ($selected.Count -eq 0) {
-    $cats = @($allItems | ForEach-Object { [string](Get-PropSafe $_ 'Category') } | Sort-Object -Unique) -join ', '
+    $cats = @($allItems | ForEach-Object { [string](Get-Prop $_ 'Category') } | Sort-Object -Unique) -join ', '
     throw ('拒绝执行：-Select 没有命中任何条目。清单中可用的 Category: ' + $cats)
 }
 foreach ($s in $selList) {
     $found = $false
     foreach ($i in $allItems) {
-        if ([string](Get-PropSafe $i 'Category') -eq $s -or [string](Get-PropSafe $i 'Name') -eq $s) { $found = $true; break }
+        if ([string](Get-Prop $i 'Category') -eq $s -or [string](Get-Prop $i 'Name') -eq $s) { $found = $true; break }
     }
     if (-not $found) { $script:Notes += ('选择词 "' + $s + '" 未在清单中命中任何条目（请检查拼写）。') }
 }
 
 # ---------- 顺序不变量：清空回收站排最前（对齐上游 Cleaner.cs:27-28） ----------
 $ordered = @()
-foreach ($i in $selected) { if ((Get-PropSafe $i 'Action') -eq 'EmptyRecycleBin') { $ordered += $i } }
-foreach ($i in $selected) { if ((Get-PropSafe $i 'Action') -ne 'EmptyRecycleBin') { $ordered += $i } }
+foreach ($i in $selected) { if ((Get-Prop $i 'Action') -eq 'EmptyRecycleBin') { $ordered += $i } }
+foreach ($i in $selected) { if ((Get-Prop $i 'Action') -ne 'EmptyRecycleBin') { $ordered += $i } }
 $selected = $ordered
 
 # ---------- 条目指纹（Path+Bytes+Action+Tier）+ stage 文件哈希 ----------
 $fpLines = @()
 foreach ($i in $selected) {
-    $fpLines += (([string](Get-PropSafe $i 'Path')) + '|' + ([string](Get-PropSafe $i 'Bytes')) + '|' +
-                 ([string](Get-PropSafe $i 'Action')) + '|' + ([string](Get-PropSafe $i 'Tier')))
+    # 指纹存**归一化绝对路径**：只钉字符串的话，相对路径在演练/执行两个进程里可按各自 CWD
+    # 展开成不同目标（反例①同源）；guard 已硬拒非绝对路径，这里让指纹也钉住实际删除对象。
+    $fpLines += ((Get-NormPath ([string](Get-Prop $i 'Path'))) + '|' + ([string](Get-Prop $i 'Bytes')) + '|' +
+                 ([string](Get-Prop $i 'Action')) + '|' + ([string](Get-Prop $i 'Tier')))
 }
 $fpLines = @($fpLines | Sort-Object)
 $tmpFp = Join-Path $env:TEMP ('disk-space-review-fp-' + [Guid]::NewGuid().ToString('N') + '.txt')
@@ -365,13 +326,13 @@ $confirmedPath = $Stage + '.confirmed.json'
 $deletable = @()
 $script:VolAcc = @{}       # 本批预估增量（字节）/盘符，用于配额闸门累计
 foreach ($i in $selected) {
-    $nm   = [string](Get-PropSafe $i 'Name')
-    $cat  = [string](Get-PropSafe $i 'Category')
-    $path = [string](Get-PropSafe $i 'Path')
-    $tier = [string](Get-PropSafe $i 'Tier')
-    $act  = [string](Get-PropSafe $i 'Action')
-    $by   = [long](Get-PropSafe $i 'Bytes')
-    $why  = [string](Get-PropSafe $i 'Reason')
+    $nm   = [string](Get-Prop $i 'Name')
+    $cat  = [string](Get-Prop $i 'Category')
+    $path = [string](Get-Prop $i 'Path')
+    $tier = [string](Get-Prop $i 'Tier')
+    $act  = [string](Get-Prop $i 'Action')
+    $by   = [long](Get-Prop $i 'Bytes')
+    $why  = [string](Get-Prop $i 'Reason')
 
     Write-Output ''
     Write-Output (('条目 [{0}] {1} ｜ {2} ｜ Tier={3} ｜ Action={4}') -f $cat, $nm, (Format-Bytes $by), $tier, $act)
@@ -486,10 +447,10 @@ if (-not (Test-Path -LiteralPath $confirmedPath)) {
 $confRead = $null
 try { $confRead = Get-Content -Raw -Encoding UTF8 -LiteralPath $confirmedPath | ConvertFrom-Json } catch { }
 if ($null -eq $confRead) { throw '拒绝执行：confirmed 文件不可读或损坏。删除它并重新演练。' }
-if ([string](Get-PropSafe $confRead 'stage_sha256') -ne $fileHash) {
+if ([string](Get-Prop $confRead 'stage_sha256') -ne $fileHash) {
     throw '拒绝执行：stage.json 在演练之后被修改过（文件哈希不一致）。请重新演练复核。'
 }
-if ([string](Get-PropSafe $confRead 'items_fp') -ne $itemsFp) {
+if ([string](Get-Prop $confRead 'items_fp') -ne $itemsFp) {
     throw '拒绝执行：选定条目（Path+Bytes+Action+Tier 指纹）与演练复核时不一致——清单被篡改或本次选择不同。请重新演练。'
 }
 
@@ -682,14 +643,15 @@ foreach ($d in $deletable) {
 
 # ---------- 执行第三步：逐条目回收（消失复查 + $I 元数据双关；探测失败卷整卷拒绝） ----------
 $youngCut = (Get-Date).AddDays(-1)
+$youngCutUtc = [DateTime]::UtcNow.AddDays(-1)
 $batchSince = [DateTime]::UtcNow.AddSeconds(-2).Ticks
 $pending = @()          # 第一阶段结果：内联 +=，不用泛型集合
 foreach ($d in $deletable) {
     if ($d.Kind -ne 'Target') { continue }
     $it = $d.Item
     $path = $d.Path
-    $cat = [string](Get-PropSafe $it 'Category')
-    $by = [long](Get-PropSafe $it 'Bytes')
+    $cat = [string](Get-Prop $it 'Category')
+    $by = [long](Get-Prop $it 'Bytes')
 
     if ($script:CapBlocked.ContainsKey($d.Letter)) {
         $script:Cnt.SkippedItems += 1
@@ -718,6 +680,12 @@ foreach ($d in $deletable) {
             if ($cat -eq 'temp' -and (-not ($c -is [System.IO.DirectoryInfo])) -and $c.LastWriteTime -gt $youngCut) {
                 $script:Cnt.YoungFiles += 1          # temp 类只清一天前的（scan 阶段承诺的年龄闸）
                 continue
+            }
+            if ($cat -eq 'temp' -and ($c -is [System.IO.DirectoryInfo])) {
+                # 反例⑥修复（B19）：temp 承诺"仅清超过一天"只对**文件**逐层成立——旧目录里的
+                # 当天新文件此前会随目录整体回收。子树含一天内文件即整目录跳过（保守，账目单列）。
+                $yp = Measure-Tree -Path $c.FullName -AbortNewerThanUtc $youngCutUtc
+                if ($yp.Aborted) { $script:Cnt.YoungDirs += 1; continue }
             }
             $targets += $c.FullName
         }
@@ -838,7 +806,6 @@ if ($Apply -and (($script:Unexpected -or $script:BatchFatal) -or $script:Cnt.Har
     $script:ExitCode = 2
 }
 exit $script:ExitCode
-
 
 
 

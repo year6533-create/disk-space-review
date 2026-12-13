@@ -97,12 +97,23 @@ Tier A 用整路径等值（`guard.ps1:119-123`）= 上游语义，报错文案�
 
 ### 1.5 其余无条件拒绝（`Test-PathGuard` 判据顺序）
 
-1. 盘符根 / 过短路径（`Length ≤ 3`）—— `guard.ps1:109-111`
-2. UNC（`\\` 开头）—— `guard.ps1:112-114`，"本 skill 不在网络位置执行删除"
-3. Tier A 本体命中 —— `guard.ps1:119-123`
-4. Tier B 自身或任一祖先命中 —— `guard.ps1:124-130`
-5. 路径任一层是 reparse point —— `guard.ps1:132-143`
-6. 涉及 `.net` 运行时解包目录 —— `guard.ps1:145-147`
+> 2026-12-13 起本节以**函数内注释**为准（历史上行号引用随每次修改漂移，不再逐处维护）。
+
+0. **非"盘符绝对路径"一律拒绝**（相对路径、裸盘符 `C:`、无盘符根 `\..`）——实测反例：
+   `Get-NormPath` 借 `GetFullPath` 把 `C:` 按**进程 CWD** 展开，CWD 落在非禁区时整条护栏被绕过，
+   "任何盘符根无条件拒绝"不再成立。判定的**纯函数性**（只依赖输入串，不依赖进程状态）由此入列第一闸。
+   注意 UNC 检查先于本条，专属文案不变（回归测试钉着）。
+1. 盘符根 / 过短路径（`Length ≤ 3`）
+2. UNC（`\\` 开头）——"本 skill 不在网络位置执行删除"
+3. Tier A 本体命中
+4. Tier B 自身或任一祖先命中
+5. 路径任一层是 reparse point
+6. 涉及 `.net` 运行时解包目录
+
+实测佐证（本机 5.1 与 .NET 双版本）：`GetFullPath` 底层走原生 `GetFullPathName`，
+对**存在于磁盘**的路径会展开 8.3 短名（`C:\PROGRA~1`→`C:\Program Files`、`C:\PROGRA~3`→`ProgramData`）
+并剥掉尾点/尾空格——Tier 命中因此天然覆盖这些变体；对**不存在**的路径这些折叠退化为纯词法
+（此时删除本来也是无操作）。该依赖是隐式的，已由 `_test_props.ps1` I 组随机变体钉住。
 
 > 注：`%PROGRAMDATA%` 列为 Tier B 后，`windows` 类里的
 > `Env.PD("Microsoft","Windows","WER","ReportArchive"/"ReportQueue")`（`Scanner.cs:269`）
@@ -462,16 +473,24 @@ usually portable apps, not installers." 这条克制值得照搬 —— 宽扩�
 
 ## 五、护栏不变量（改脚本时的验收线）
 
-任何对 `guard.ps1` 的修改必须保持下列性质，否则视为回归。前 4 条已在本会话复跑中逐条 OK（见 1.6）。
+任何对 `guard.ps1` 的修改必须保持下列性质，否则视为回归。逐条落为可执行断言于
+`scripts/_test_props.ps1`（编号见括号）。
 
 1. `%LOCALAPPDATA%`、`%APPDATA%`、`%USERPROFILE%`、`C:\Users` 的**子路径**必须放行（D 组 7 条）；
    它们的**本体**必须拦截（E 组 5 条）。
 2. 任何 Tier B 成员的整棵子树必须拦截，含 `System32\config` 这类上游空隙（C 组 17 条）。
-3. 命中即 `throw`，消息以「拒绝操作：」开头，不得返回 `$false`、不得静默跳过（对应 D4）。
+   短名/尾点/双斜杠变体折叠依赖原生 `GetFullPathName`（见 1.5 末注），变体用例已入 I 组。
+3. 命中即 `throw`，消息以「拒绝操作：」开头，不得返回 `$false`、不得静默跳过（对应 D4，I 组 fuzz）。
 4. 枚举与守卫两层都要拒绝 reparse point；祖先链任一层是链接即整条拒绝（对应第二章）。
-5. 扫描路径全程只读：`scan.ps1` 不得引用任何删除函数；`clean.ps1 -Apply` 之外无删除入口。
-6. 待补的回归用例【归纳建议，尚未写入脚本】：OneDrive 企业名变体、重定向后的 Downloads、
-   硬链接双名的体积口径、回收站配额超限时的"跳过并报告"分支。
+5. 扫描路径全程只读：`scan.ps1`/`dupes.ps1`/`apps.ps1` 代码内零删除原语；
+   `clean.ps1` 仅两处 `Remove-Item`（均为自造临时文件）（I 组静态断言）。
+6. **判定纯函数性**（B18）：同一输入串在任何进程 CWD 下判定相同——非盘符绝对路径一律拒绝；
+   `clean.ps1` 条目指纹必须存**归一化绝对路径**（防演练/执行两进程各按各的 CWD 解释）。
+7. **档位值域封闭**（I 组）：scan 落盘 Tier ∈ {Safe, Check, Keep}；"Rebuilds itself" 仅是话术。
+8. **temp 年龄闸递归到目录级**（B19）：子树含一天内文件的目录整体跳过并入账（YoungDirs），
+   兑现 scan 对 temp 类"仅清理超过一天"的承诺。
+9. 未覆盖的既有缺口保持诚实标注：TOCTOU 窗口（§2.5）、OneDrive 企业名变体、重定向后的 Downloads
+   （§1.7）、硬链接体积口径（§D8）——这些是**已知未解**，不得被"顺手"当成已解决。
 
 ---
 
@@ -481,7 +500,7 @@ usually portable apps, not installers." 这条克制值得照搬 —— 宽扩�
 |---|---|
 | "九种攻击场景" | **未能核实**。`JunctionTests.cs` 实测 8 个 `[Fact]`；6 条链接攻击 + 3 条正向回归的拆法可得 9，属计数口径差异（见 2.4 表下注） |
 | SKILL.md:46 引的「我不太确定——这个文件夹名很通用」 | strings.json 与全部 `tests/*.cs` 中**找不到**对应原文，应视为中文归纳。逐字可引的等价物是 `CacheFinderTests.cs:33` 的注释 "A lone `cache` with no Chromium layout around it could be logins or game data." 与 `LeftoverFinderTests.cs:49` 的 `// name too short to judge` |
-| 本机回收站配额读取 | **未实测**。`SHQueryRecycleBin` 返回的是**当前已用**体积与条目数（`Native.cs:81-89`），并不直接给出卷配额；判定"会不会超"需另取 SID 目录下 `$Recycle.Bin` 的配额设置。**本 skill 尚未取得配额值**，`clean.ps1` 落地前此项为待办 |
+| 本机回收站配额读取 | **已实现并实测**（clean.ps1 `Get-VolumeState`）：配额读注册表 `HKCU\…\BitBucket\Volume\<GUID>\MaxCapacity`（MB，实测单位校准），GUID 经 `GetVolumeNameForVolumeMountPointW` 映射，未设时按卷容量 5% 估算并标注依据；用量=SID 目录 `$R*` 递归求和。残余：`NukeOnDelete=1` 分支未在真机测过（测试机全卷 Nuke=0） |
 | `guard.ps1` 是否已在本机真实缓存路径上跑过 `-Apply` | **未执行**。本会话只跑了 `_test_guard.ps1`（其断言建在 `%TEMP%` 自造目录与 junction 上），真实删除路径未验证 |
 | TOCTOU 在 PowerShell 侧的窗口大小 | 未量化。仅能确认"无同句柄能力"（2.5） |
 | `Strings.zh-Hans.resx` 与 strings.json 是否逐字一致 | 已核**键数**一致（strings.json 264 键、`Strings.zh-Hans.resx` 264 个 `<data>`、`Strings.resx` 264、`S.g.cs` 264 个属性），**未**逐条比对文本值。权威源是 `strings.json`（`Localization/README.md:3-8`："Every user-facing string lives in `strings.json` … The generated files come out of it"） |

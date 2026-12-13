@@ -46,19 +46,8 @@ $script:SelfTest = ($MyInvocation.InvocationName -eq '.')
 $script:MinBytes = [long]$MinSizeMB * 1MB
 
 # ---------- 安全读取器 ----------
-# StrictMode 2.0 下读取不存在的属性即抛错，而卸载键的 DisplayName / Publisher /
-# InstallLocation / EstimatedSize 都可能缺失（本机实测 279 个键中 InstallLocation 非空仅 74 个），
-# 所以任何注册表属性都必须走这里，不得用 $p.Foo 直接取。
-# ⚠️ 函数名绝不能用 gp / gi / sp 之类：PowerShell 里 `gp` 是 Get-ItemProperty 的**内置别名**，
-#    而命令解析顺序是 Alias 优先于 Function —— 自写的 `function GP` 会被别名劫持，
-#    把上一个 PSObject 当成注册表路径，报出「找不到驱动器 @{...}」这种看似无关的错误。
-function Get-Prop {
-    param($Obj, [string]$Name)
-    if ($null -eq $Obj) { return $null }
-    $pi = $Obj.PSObject.Properties[$Name]
-    if ($null -ne $pi) { return $pi.Value }
-    return $null
-}
+# Get-Prop（StrictMode 安全属性读取器）现由 guard.ps1 统一提供，历史上此处曾是三份拷贝之一。
+# 函数名绝不能用 gp/gi/sp：内置别名解析优先于函数，`function gp` 会被别名劫持（_test_props B09 钉住）。
 
 # 安装器常把整条命令行塞进 InstallLocation，本机实测有 ["C:\Program Files\Argus"] 与
 # ["C:\Program Files\Tencent\Weixin"] 两条：不剥掉包裹引号就永远判"路径不存在"，
@@ -348,7 +337,7 @@ function Get-AppRow {
         $hiveStat.Add($st) | Out-Null
     }
     # 口径必须拆开报：键数 / 有 DisplayName 的 / 回退用键名的 / 属性读不到的。
-    # 首版这里印过一句"本机实测应约 226"——那是把一次实测的数字硬编码进代码，
+    # 首版这里印过一句"本机实测应约 2xx"——那是把一次实测的数字硬编码进代码，
     # 换台机器就变成假对照，已删除。
     $named = 0; $fallback = 0
     foreach ($r in $rows) { if ($r.NameSource -eq 'DisplayName') { $named = $named + 1 } else { $fallback = $fallback + 1 } }
@@ -590,4 +579,3 @@ if (-not [string]::IsNullOrWhiteSpace($Out)) {
     $report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $Out -Encoding UTF8
     Write-Output ("apps -> {0}" -f $Out)
 }
-

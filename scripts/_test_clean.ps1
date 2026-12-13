@@ -215,7 +215,9 @@ $stage4 = Join-Path $root 'stage4.json'
 @{ scanned_at=(Get-Date).ToString('o'); items=$items4 } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $stage4 -Encoding UTF8
 Run-Clean @('-Stage', $stage4, '-Select', 'probetest')
 Run-Clean @('-Stage', $stage4, '-Select', 'probetest', '-Apply', '-RecycleBinProbe', '0x80070005')
-Assert ($script:LastText -match '探针\(观察\) C: 失败') '6a：注入模式下探针仍真调 API 并观察到本沙箱降级（lead 指令：降级必须能被 canary 观察）'
+# B21 修正：原断言把"本沙箱必降级"当恒真——在正常终端里探针会真通过，测试反而变红。
+# 该用例要钉的性质是"注入模式下探针仍真调 API 并如实报告结果"，通过/失败都算如实。
+Assert ($script:LastText -match '探针\(观察\) C: (通过|失败)') '6a：注入模式下探针仍真调 API 并如实报告（降级环境=失败，正常环境=通过）'
 Assert ($script:LastText -match '不是真实运行') '6a：注入轮带"测试观察用例、非真实运行"显式告警'
 Assert ($script:LastText -match 'HardDenied=1\s+Failed=0') '6a：硬拒绝单列账目 HardDenied=1 Failed=0（不是模糊的"没删成"，也不与真失败合并）'
 Assert ($script:LastText -match '被系统硬拒绝') '6a：明细措辞=系统硬拒绝（该卷回收站被禁用/沙箱不可写），批次未中止'

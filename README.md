@@ -1,4 +1,4 @@
-# disk-space-review
+﻿# disk-space-review
 
 > 一套让 AI agent 代你做 Windows 磁盘清理时**仍然由你决策**的纪律与脚本。
 > 扫描 → 逐项解释 → 你复核 → 才动手；删除一律送回收站，且先证明回收站真的可用。
@@ -51,7 +51,8 @@ else, don't run that file."* —— 因此我们不可能也不应该以任何�
 
 **三段式**：① 空间在哪 → ② 这是什么 → ③ 接下来复核什么。没有 ② 的清单不算完成 ①。
 
-**四分法档位**（代码真值只有 `Safe/Review` 两档，四档是「档位 × 默认勾选」的对外投影）：
+**四分法档位**（上游真值只有 `Safe/Review` 两档；本实现落盘 `Safe/Check/Keep` 三档，
+四档中的 "Rebuilds itself" 只是解释口径——包管理缓存一律 Check 不预选，见 SKILL.md 决策注）：
 
 | 对用户说 | 含义 |
 |---|---|
@@ -60,7 +61,7 @@ else, don't run that file."* —— 因此我们不可能也不应该以任何�
 | Check first | 属用户数据、判据含启发式、**或置信度不足** |
 | Keep | 系统依赖或需专用工具，**永不进删除清单**，只给官方路径 |
 
-**双层硬拒绝**（`guard.ps1`，39 项断言）：
+**双层硬拒绝**（`guard.ps1`，39 项样本断言 + 67 项属性测试）：
 
 - Tier A（仅禁目录本体，子条目可清）：`%USERPROFILE%`、`C:\Users`、`%LOCALAPPDATA%`、
   `%APPDATA%`、`%PROGRAMDATA%`、`Downloads`
@@ -117,25 +118,43 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\clean.ps1 -Stage sta
 # 可选：重复文件（三级收敛）与已装应用（实测体积 vs 安装器自报）
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\dupes.ps1 -Path "D:\Downloads" -MinSize 50 -Groups
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\apps.ps1 -Top 20
+
+# 回归与属性测试（改脚本后的验收线；-Quick 跳过子进程类用例）
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\_test_props.ps1 [-Seed 20261213] [-Quick] [-Only B01,B12]
 ```
 
 退出码：`0` 正常 ｜ `1` 用法错误 ｜ `2` 账上有 Failed ｜ `4` **环境不支持回收站，全批拒绝**。
+（SKILL.md 曾把探针拒绝写成"退出码 3"——已按代码统一为 4。）
 
-分账刻意不合并：`Recycled / Skipped / Denied / HardDenied / Failed` 各自单列，回收字节
-**不计入 Freed**，并另给一套"卷空闲前后实测差值"——两套口径并列，不互相替代。
+分账刻意不合并：`Recycled / Skipped / Denied / HardDenied / Failed` 五个互斥桶各自单列（属性测试断言
+五桶和==条目数），回收字节**不计入 Freed**，并另给一套"卷空闲前后实测差值"——两套口径并列不互相替代。
+本工具没有硬删路径，所以不设"真删除文件数"字段（旧版 `Files` 恒 0，是死账目，已删）。
 
 ## 已验证 / 未验证
 
 **已验证环境**：Windows 11 x64 · Windows PowerShell **5.1**（非 pwsh 7）· 回收站已启用 ·
 `FullLanguage` 模式。回归测试全绿：`_test_guard.ps1` 39/39、`_test_dupes.ps1` 26/26、
-`_test_clean.ps1` 66/66。
+`_test_clean.ps1` 66–67/66（分支计数随环境走：回收可用=真回收全账）、
+**新增** `_test_props.ps1` 67/67（双种子复跑）。
+
+**2026-12-13 优化轮修掉的实现级反例**（详见报告与 `_test_props.ps1` 对应编号）：
+
+- **护栏曾被裸盘符绕过**（B18）：`Get-NormPath` 按进程 CWD 展开 `C:`，CWD 落在非禁区时整条护栏放行；
+  现 Test-PathGuard 硬拒一切非"盘符绝对路径"，clean 条目指纹改钉归一化绝对路径。
+- **temp 类年龄闸漏了目录**（B19）：旧目录里的当天新文件会随目录整体回收，违背"仅清超过一天"承诺；
+  现对 temp 目录做子树探测，含一天内文件即整目录跳过并进账（YoungDirs）。
+- **`Rebuilds` 幽灵档位**（I 组）：文档承诺四档默选、代码从不产出该档——文档已迁就实现。
+- **`Files` 死账目**、`Get-NormPath` 零效分支、三份 `Get-Prop` 重复：删。
+- **测试自身污染用户目录**（B20）：禁区演示目录不再在 Documents 里留目录壳；
+  **测试把环境当恒真**（B21）：探针注入用例不再要求在正常终端里"观察=失败"。
+- 真实回收成功路径（`$I` 元数据证实、消失复查）已于 2026-12-13 在沙箱外完整跑通并入 `_test_clean` 断言。
 
 **以下项未验证，请勿当作已支持**：
-- 真实环境的回收站端到端成功路径（开发沙箱内必降级，无法复现；已在沙箱外验证过 $I/$R 生成，但成功分支的完整账目在该次未覆盖）
 - `SHEmptyRecycleBinW` 的**成功**路径（设计上不在真实机器上试，避免销毁用户待恢复文件）
 - `NukeOnDelete=1` 卷的拒绝分支（测试机全卷 Nuke=0）
 - 硬链接场景（PS 5.1 下无法可靠判定，**同内容多硬链接会被误判为重复，且删一条不会释放空间**）
 - 符号链接与 UNC 根（仅测过 junction）；超长路径（>260 字符）
+- 其他用户配置文件的保护：护栏集合取自**当前用户**特殊文件夹，`C:\Users\<他人>\Documents` 不在禁区（按单用户工具设计）
 - PowerShell 7+、Windows 10 及更早版本、非 UTF-8 控制台
 
 ## 已知边界

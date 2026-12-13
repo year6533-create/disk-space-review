@@ -1,4 +1,4 @@
-# 分类知识库：路径 → 是什么 → 能不能删 → 置信度
+﻿# 分类知识库：路径 → 是什么 → 能不能删 → 置信度
 
 来源：`krezio/roomy` main 分支 `Scanner.cs` / `Models.cs` / `LeftoverFinder.cs` / `CacheFinder.cs`，
 已用 REA 对本机 `0.1.8.0`（`Roomy.dll`，SHA-256 `02f00437…e44822fc`）核对枚举、动作与 P/Invoke 一致。

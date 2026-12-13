@@ -74,10 +74,23 @@ function Get-NormPath {
     param([string]$Path)
     if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
     $p = $Path
+    # 注意：对裸盘符（'C:'）与相对路径，GetFullPath 会按**进程 CWD** 展开——
+    # 判定就不再是输入的纯函数。调用方必须先过 Test-PathGuard 的绝对路径硬拒；
+    # 此处不做二次防御（_test_props B18 钉住该契约）。
     try { $p = [System.IO.Path]::GetFullPath($p) } catch { }
-    $p = $p.TrimEnd('\', '/')
-    if ($p.Length -gt 2 -and $p.EndsWith(':')) { $p = $p + '\' ; $p = $p.TrimEnd('\') }
-    return $p
+    return $p.TrimEnd('\', '/')
+}
+
+# ---------- 安全属性读取器（scan/clean/apps 共用，历史上三处重复定义） ----------
+# StrictMode 2.0 下读取不存在属性即抛错；注册表/JSON 的字段都可能缺失。
+# 函数名绝不能用 gp/gi/sp 等：它们是内置别名，命令解析 Alias 优先于 Function，
+# 自写 `function gp` 会被别名劫持（apps.ps1 实测踩过，_test_props B09 钉住）。
+function Get-Prop {
+    param($Obj, [string]$Name)
+    if ($null -eq $Obj) { return $null }
+    $pi = $Obj.PSObject.Properties[$Name]
+    if ($null -ne $pi) { return $pi.Value }
+    return $null
 }
 
 # 路径的每一级祖先（含自身）
@@ -99,6 +112,8 @@ function Get-PathChain {
 # ---------- 核心守卫 ----------
 <#
 Test-PathGuard —— 命中即 throw，消息一律以「拒绝操作：」开头，便于上层结构化判别。
+ 0. 非绝对路径（相对路径、裸盘符 'C:'）—— 判定必须与进程 CWD 无关（2026-12-13 审计反例：
+     GetFullPath 按 CWD 展开 'C:'，CWD 落在非禁区时整条护栏被绕过）
   1. 盘符根 / UNC 根 / 长度 ≤ 3
   2. 自身精确命中 Tier A（容器目录本体）
   3. 自身或任一祖先命中 Tier B（子树禁区）
@@ -108,12 +123,18 @@ Test-PathGuard —— 命中即 throw，消息一律以「拒绝操作：」开�
 function Test-PathGuard {
     param([Parameter(Mandatory)][string]$Path)
 
+    # 判定的纯函数性：拒绝一切依赖进程 CWD 才能解释的输入形态。
+    # 顺序刻意如下：UNC 先给专属文案（回归测试钉着），再拒绝其余非盘符绝对形态。
+    # 允许：X:\... 与 X:/...。拒绝：'C:'、'\..'（无盘符根）、一切相对路径。
+    if ($Path.StartsWith('\\')) {
+        throw "拒绝操作：UNC 路径 '$Path'。本 skill 不在网络位置执行删除。"
+    }
+    if ($Path -notmatch '^[A-Za-z]:[\\/]') {
+        throw "拒绝操作：'$Path' 不是带盘符的绝对路径。相对路径/裸盘符的判定取决于进程 CWD，护栏拒绝这种不确定性。"
+    }
     $norm = Get-NormPath $Path
     if ($norm.Length -le 3) {
         throw "拒绝操作：疑似盘符根或过短路径 '$Path'。"
-    }
-    if ($norm.StartsWith('\\')) {
-        throw "拒绝操作：UNC 路径 '$Path'。本 skill 不在网络位置执行删除。"
     }
 
     $layer = Get-ProtectedLayer
@@ -160,9 +181,12 @@ function Measure-Tree {
     param(
         [Parameter(Mandatory)][string]$Path,
         [Nullable[TimeSpan]]$MinAge = $null,
-        [int]$MaxDepth = 40
+        [int]$MaxDepth = 40,
+        # 早停谓词（提速 A1 / 反例⑥ B19）：遇到任何 LastWriteTimeUtc 严格新于此 UTC 时刻的文件
+        # 立即停止遍历并置 Aborted=$true——调用方据此短路，无需为"含新文件"的目录付全树成本。
+        [Nullable[DateTime]]$AbortNewerThanUtc = $null
     )
-    $result = [pscustomobject]@{ Bytes = [long]0; Files = 0; Newest = [DateTime]::MinValue; Root = $null }
+    $result = [pscustomobject]@{ Bytes = [long]0; Files = 0; Newest = [DateTime]::MinValue; Root = $null; Aborted = $false }
 
     if (-not (Test-Path -LiteralPath $Path)) { return $result }
 
@@ -172,10 +196,12 @@ function Measure-Tree {
     $result.Root = Get-NormPath $Path
 
     $cutoff = if ($null -eq $MinAge) { [DateTime]::MaxValue } else { [DateTime]::UtcNow - $MinAge }
+    $abortT = if ($null -eq $AbortNewerThanUtc) { [DateTime]::MaxValue } else { $AbortNewerThanUtc }
 
     if (Test-Path -LiteralPath $Path -PathType Leaf) {
         $fi = New-Object System.IO.FileInfo $Path
         $result.Newest = $fi.LastWriteTimeUtc
+        if ($fi.LastWriteTimeUtc -gt $abortT) { $result.Aborted = $true; return $result }
         if ($fi.LastWriteTimeUtc -le $cutoff) { $result.Bytes = $fi.Length; $result.Files = 1 }
         return $result
     }
@@ -184,7 +210,7 @@ function Measure-Tree {
     $rootDi = New-Object System.IO.DirectoryInfo $result.Root
     $stack.Push(@{ Dir = $rootDi; Depth = 0 })
 
-    while ($stack.Count -gt 0) {
+    while ($stack.Count -gt 0 -and -not $result.Aborted) {
         $entry = $stack.Pop()
         $dir = $entry.Dir
         try { $children = @($dir.EnumerateFileSystemInfos()) } catch { continue }
@@ -198,6 +224,7 @@ function Measure-Tree {
                 }
             } else {
                 $fi = [System.IO.FileInfo]$si
+                if ($fi.LastWriteTimeUtc -gt $abortT) { $result.Aborted = $true; break }
                 if ($fi.LastWriteTimeUtc -gt $result.Newest) { $result.Newest = $fi.LastWriteTimeUtc }
                 if ($fi.LastWriteTimeUtc -le $cutoff) {
                     $result.Bytes += $fi.Length
